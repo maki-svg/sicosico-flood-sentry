@@ -1,0 +1,15 @@
+# Node / Next.js / Vercel
+web/node_modules/
+web/.next/
+web/.vercel/
+web/.env
+web/.env.*
+!web/.env.example
+
+# Temporary / local scratch files
+nul
+scratch_*.py
+shopee_page.html
+*.log
+.DS_Store
+Thumbs.db

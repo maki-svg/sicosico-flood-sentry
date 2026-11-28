@@ -1,0 +1,162 @@
+[
+  {
+    "part": "field_node_front",
+    "triangles": 12996,
+    "bounds_mm": [
+      [
+        -79.0,
+        -72.0,
+        0.0
+      ],
+      [
+        100.0,
+        72.0,
+        69.0
+      ]
+    ],
+    "volume_mm3": 223288.3,
+    "binary_stl": true,
+    "watertight": true,
+    "connected_components": 1
+  },
+  {
+    "part": "field_node_rear",
+    "triangles": 3388,
+    "bounds_mm": [
+      [
+        -79.0,
+        -45.0,
+        0.0
+      ],
+      [
+        79.0,
+        45.0,
+        8.6
+      ]
+    ],
+    "volume_mm3": 85149.8,
+    "binary_stl": true,
+    "watertight": true,
+    "connected_components": 1
+  },
+  {
+    "part": "rain_sensor_side_mount",
+    "triangles": 4180,
+    "bounds_mm": [
+      [
+        80.5,
+        -30.5,
+        0.0
+      ],
+      [
+        204.0,
+        30.5,
+        30.24
+      ]
+    ],
+    "volume_mm3": 83676.9,
+    "binary_stl": true,
+    "watertight": true,
+    "connected_components": 1
+  },
+  {
+    "part": "solar_crossbar",
+    "triangles": 1860,
+    "bounds_mm": [
+      [
+        -11.0,
+        -95.0,
+        0.0
+      ],
+      [
+        11.0,
+        95.0,
+        8.0
+      ]
+    ],
+    "volume_mm3": 32146.8,
+    "binary_stl": true,
+    "watertight": true,
+    "connected_components": 1
+  },
+  {
+    "part": "solar_leg_low",
+    "triangles": 1004,
+    "bounds_mm": [
+      [
+        -17.0,
+        -16.0,
+        0.0
+      ],
+      [
+        17.0,
+        16.0,
+        36.13
+      ]
+    ],
+    "volume_mm3": 23265.5,
+    "binary_stl": true,
+    "watertight": true,
+    "connected_components": 1
+  },
+  {
+    "part": "solar_leg_high",
+    "triangles": 996,
+    "bounds_mm": [
+      [
+        -17.0,
+        -16.0,
+        0.0
+      ],
+      [
+        17.0,
+        16.0,
+        62.91
+      ]
+    ],
+    "volume_mm3": 38799.1,
+    "binary_stl": true,
+    "watertight": true,
+    "connected_components": 1
+  },
+  {
+    "part": "solar_frame_clip",
+    "triangles": 336,
+    "bounds_mm": [
+      [
+        -11.0,
+        -19.0,
+        0.0
+      ],
+      [
+        11.0,
+        11.0,
+        26.2
+      ]
+    ],
+    "volume_mm3": 5309.1,
+    "binary_stl": true,
+    "watertight": true,
+    "connected_components": 1
+  },
+  {
+    "part": "solar_end_stop",
+    "triangles": 612,
+    "bounds_mm": [
+      [
+        -9.0,
+        -19.0,
+        0.0
+      ],
+      [
+        69.0,
+        19.0,
+        26.2
+      ]
+    ],
+    "volume_mm3": 17399.0,
+    "binary_stl": true,
+    "watertight": true,
+    "connected_components": 1
+  }
+]
