@@ -176,23 +176,53 @@ export async function POST(req: NextRequest) {
     "LIVE TELEMETRY:\n" +
     telemetryContext;
 
-  // 3. Generate reply with Groq Llama 3.3 70B
-  const chatRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${groqKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "llama-3.3-70b-versatile",
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: transcript },
-      ],
-      temperature: 0.4,
-      max_tokens: 140,
-    }),
-  });
+  // 3. Generate reply with Groq chat (try llama-3.1-8b-instant, else auto-pick from /v1/models)
+  const callGroqChat = async (model: string) =>
+    fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${groqKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: transcript },
+        ],
+        temperature: 0.4,
+        max_tokens: 140,
+      }),
+    });
+
+  let chatRes = await callGroqChat("llama-3.1-8b-instant");
+  if (chatRes.status === 404 || chatRes.status === 403 || chatRes.status === 400) {
+    const modelsRes = await fetch("https://api.groq.com/openai/v1/models", {
+      headers: { Authorization: `Bearer ${groqKey}` },
+    });
+    if (modelsRes.ok) {
+      const modelsJson = (await modelsRes.json()) as { data?: Array<{ id?: string; active?: boolean }> };
+      const candidates = (modelsJson.data ?? [])
+        .map((m) => m.id ?? "")
+        .filter(
+          (id) =>
+            id.length > 0 &&
+            !id.includes("whisper") &&
+            !id.includes("orpheus") &&
+            !id.includes("tts") &&
+            !id.includes("guard") &&
+            !id.includes("safeguard")
+        );
+      for (const fallbackModel of candidates.slice(0, 3)) {
+        const retry = await callGroqChat(fallbackModel);
+        if (retry.ok) {
+          chatRes = retry;
+          break;
+        }
+        chatRes = retry;
+      }
+    }
+  }
 
   if (!chatRes.ok) {
     const errText = await chatRes.text().catch(() => "");
