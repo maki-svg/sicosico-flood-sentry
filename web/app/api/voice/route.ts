@@ -39,19 +39,48 @@ function formatNodeSummary(label: string, raw: string | null, nowMs: number): st
   }
 }
 
-/** Downsample 24 kHz 16-bit signed LE mono PCM to 16 kHz (3:2 ratio) via linear interpolation. */
-function downsample24kTo16k(pcm24: Buffer): Buffer {
-  const inSamples = Math.floor(pcm24.length / 2);
-  if (inSamples < 2) return Buffer.alloc(0);
-  const outSamples = Math.floor((inSamples * 2) / 3);
-  const out = Buffer.allocUnsafe(outSamples * 2);
+/** Parse a WAV buffer and resample 16-bit PCM to 16 kHz mono signed LE PCM. */
+function wavToPcm16kMono(wav: Buffer): Buffer {
+  if (wav.length < 44 || wav.toString("ascii", 0, 4) !== "RIFF") {
+    return Buffer.alloc(0);
+  }
+  const channels = Math.max(1, wav.readUInt16LE(22));
+  const srcRate = Math.max(8000, wav.readUInt32LE(24));
 
-  for (let i = 0; i < outSamples; i++) {
-    const pos = i * 1.5;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = pcm24.readInt16LE(idx * 2);
-    const s1 = idx + 1 < inSamples ? pcm24.readInt16LE((idx + 1) * 2) : s0;
+  // Locate "data" chunk
+  let pos = 12;
+  let dataStart = 44;
+  let dataSize = wav.length - 44;
+  while (pos + 8 <= wav.length) {
+    const id = wav.toString("ascii", pos, pos + 4);
+    const sz = wav.readUInt32LE(pos + 4);
+    if (id === "data") {
+      dataStart = pos + 8;
+      dataSize = Math.min(sz, wav.length - dataStart);
+      break;
+    }
+    pos += 8 + sz + (sz & 1);
+  }
+
+  const inFrames = Math.floor(dataSize / (2 * channels));
+  if (inFrames < 2) return Buffer.alloc(0);
+
+  const dstRate = 16000;
+  const outFrames = Math.floor((inFrames * dstRate) / srcRate);
+  const out = Buffer.allocUnsafe(outFrames * 2);
+
+  const readMono = (frame: number) => {
+    const base = dataStart + frame * 2 * channels;
+    if (channels === 1) return wav.readInt16LE(base);
+    return Math.round((wav.readInt16LE(base) + wav.readInt16LE(base + 2)) / 2);
+  };
+
+  for (let i = 0; i < outFrames; i++) {
+    const srcPos = (i * srcRate) / dstRate;
+    const idx = Math.floor(srcPos);
+    const frac = srcPos - idx;
+    const s0 = readMono(idx);
+    const s1 = idx + 1 < inFrames ? readMono(idx + 1) : s0;
     const sample = Math.max(-32768, Math.min(32767, Math.round(s0 + (s1 - s0) * frac)));
     out.writeInt16LE(sample, i * 2);
   }
@@ -67,7 +96,8 @@ function sanitizeHeaderAscii(text: string): string {
 }
 
 // POST /api/voice — accepts 16kHz 16-bit mono WAV (or JSON { text }) from ESP32-S3,
-// injects live Redis flood telemetry, queries Gemini, and returns 16kHz 16-bit mono PCM + X-AI-Reply header.
+// transcribes via Groq Whisper, answers with live Redis telemetry via Llama 3.3,
+// and synthesizes 16kHz PCM speech via Groq Orpheus TTS.
 export async function POST(req: NextRequest) {
   const expected = process.env.TELEMETRY_API_KEY;
   const auth = req.headers.get("authorization") ?? "";
@@ -75,11 +105,50 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
   }
 
-  const geminiKey = process.env.GEMINI_API_KEY;
-  if (!geminiKey) {
-    return NextResponse.json({ ok: false, error: "GEMINI_API_KEY not configured" }, { status: 500 });
+  const groqKey = process.env.GROQ_API_KEY;
+  if (!groqKey) {
+    return NextResponse.json({ ok: false, error: "GROQ_API_KEY not configured" }, { status: 500 });
   }
 
+  // 1. Get user question (text JSON for testing, or WAV audio from ESP32-S3)
+  let transcript = "";
+  const contentType = req.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    const body = await req.json().catch(() => ({}));
+    transcript = String(body?.text ?? "").trim();
+    if (!transcript) {
+      return NextResponse.json({ ok: false, error: "empty text" }, { status: 400 });
+    }
+  } else {
+    const ab = await req.arrayBuffer();
+    if (ab.byteLength < 100) {
+      return NextResponse.json({ ok: false, error: "audio too short" }, { status: 400 });
+    }
+    const form = new FormData();
+    form.append("file", new Blob([ab], { type: "audio/wav" }), "audio.wav");
+    form.append("model", "whisper-large-v3-turbo");
+    form.append("response_format", "json");
+
+    const sttRes = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${groqKey}` },
+      body: form,
+    });
+    if (!sttRes.ok) {
+      const errText = await sttRes.text().catch(() => "");
+      return NextResponse.json(
+        { ok: false, error: `Groq Whisper failed (${sttRes.status}): ${errText.slice(0, 200)}` },
+        { status: 502 }
+      );
+    }
+    const sttJson = (await sttRes.json()) as { text?: string };
+    transcript = String(sttJson?.text ?? "").trim();
+    if (!transcript) {
+      transcript = "What is the current flood status?";
+    }
+  }
+
+  // 2. Read live river telemetry from Redis
   const nowMs = Date.now();
   let upstreamRaw: string | null = null;
   let bridgeRaw: string | null = null;
@@ -107,93 +176,64 @@ export async function POST(req: NextRequest) {
     "LIVE TELEMETRY:\n" +
     telemetryContext;
 
-  const contentType = req.headers.get("content-type") ?? "";
-  let userParts: any[];
-
-  if (contentType.includes("application/json")) {
-    const body = await req.json().catch(() => ({}));
-    const text = String(body?.text ?? "").trim();
-    if (!text) {
-      return NextResponse.json({ ok: false, error: "empty text" }, { status: 400 });
-    }
-    userParts = [{ text }];
-  } else {
-    const ab = await req.arrayBuffer();
-    if (ab.byteLength < 100) {
-      return NextResponse.json({ ok: false, error: "audio too short" }, { status: 400 });
-    }
-    const wavB64 = Buffer.from(ab).toString("base64");
-    userParts = [
-      { text: "Listen to the user's spoken question and answer it." },
-      { inlineData: { mimeType: "audio/wav", data: wavB64 } },
-    ];
-  }
-
-  // Step 1: Understand audio + answer using live flood telemetry
-  const chatRes = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts: userParts }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 160 },
-      }),
-    }
-  );
+  // 3. Generate reply with Groq Llama 3.3 70B
+  const chatRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${groqKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "llama-3.3-70b-versatile",
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: transcript },
+      ],
+      temperature: 0.4,
+      max_tokens: 140,
+    }),
+  });
 
   if (!chatRes.ok) {
     const errText = await chatRes.text().catch(() => "");
     return NextResponse.json(
-      { ok: false, error: `Gemini chat failed (${chatRes.status}): ${errText.slice(0, 200)}` },
+      { ok: false, error: `Groq chat failed (${chatRes.status}): ${errText.slice(0, 200)}` },
       { status: 502 }
     );
   }
 
   const chatJson = (await chatRes.json()) as any;
   const replyText =
-    chatJson?.candidates?.[0]?.content?.parts
-      ?.map((p: any) => p?.text ?? "")
-      .join(" ")
-      .trim() || "Sorry, I could not hear your question clearly.";
+    String(chatJson?.choices?.[0]?.message?.content ?? "").trim() ||
+    "Sorry, I could not process your question.";
 
-  // Step 2: Synthesize spoken reply via Gemini TTS (returns 24kHz 16-bit mono PCM)
+  // 4. Synthesize spoken reply via Groq Orpheus TTS (WAV -> 16kHz 16-bit mono PCM)
   let pcm16: Buffer = Buffer.alloc(0);
   try {
-    const ttsRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(geminiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: replyText }] }],
-          generationConfig: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: "Kore" },
-              },
-            },
-          },
-        }),
-      }
-    );
+    const ttsRes = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${groqKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "canopylabs/orpheus-v1-english",
+        input: replyText,
+        voice: "autumn",
+        response_format: "wav",
+      }),
+    });
 
     if (ttsRes.ok) {
-      const ttsJson = (await ttsRes.json()) as any;
-      const b64 = ttsJson?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (typeof b64 === "string" && b64.length > 0) {
-        const pcm24 = Buffer.from(b64, "base64");
-        pcm16 = downsample24kTo16k(pcm24);
-        // Cap at 12 seconds (16000 * 2 * 12 = 384000 bytes) to fit comfortably in ESP32 PSRAM
-        if (pcm16.length > 384000) {
-          pcm16 = pcm16.subarray(0, 384000);
-        }
+      const wavBuf = Buffer.from(await ttsRes.arrayBuffer());
+      pcm16 = wavToPcm16kMono(wavBuf);
+      // Cap at 12 seconds (16000 * 2 * 12 = 384000 bytes) to fit comfortably in ESP32 PSRAM
+      if (pcm16.length > 384000) {
+        pcm16 = pcm16.subarray(0, 384000);
       }
     }
   } catch {
-    // Fallback: ESP32 will still display X-AI-Reply text on screen
+    // Fallback: ESP32 still displays X-AI-Reply text on screen
   }
 
   return new NextResponse(new Uint8Array(pcm16), {
