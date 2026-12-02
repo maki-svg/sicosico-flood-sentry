@@ -242,7 +242,8 @@ export async function POST(req: NextRequest) {
           { role: "user", content: transcript },
         ],
         temperature: 0.4,
-        max_tokens: 140,
+        max_tokens: 600,
+        ...(model.includes("gpt-oss") ? { reasoning_effort: "low" } : {}),
       }),
     });
 
@@ -288,9 +289,10 @@ export async function POST(req: NextRequest) {
   }
 
   const chatJson = (await chatRes.json()) as any;
-  const replyText =
-    String(chatJson?.choices?.[0]?.message?.content ?? "").trim() ||
-    "Sorry, I could not process your question.";
+  const rawContent = String(chatJson?.choices?.[0]?.message?.content ?? "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
+  const replyText = rawContent || "Sorry, I could not process your question.";
 
   // 4. Synthesize spoken reply via Groq Orpheus TTS (WAV -> 16kHz 16-bit mono PCM)
   let pcm16: Buffer = Buffer.alloc(0);
