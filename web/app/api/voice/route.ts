@@ -129,10 +129,23 @@ function wavToPcm16kMono(wav: Buffer): Buffer {
   endF = Math.min(outFrames - 1, endF + Math.floor(dstRate * 0.16));
 
   const finalFrames = Math.max(1, endF - startF + 1);
-  const gain = peak > 100 ? Math.min(2.5, 24000 / peak) : 1.0;
+  // Compute active speech RMS and boost loudness cleanly with soft tanh limiting (no harsh clipping)
+  let sumSq = 0;
+  let activeCount = 0;
+  for (let i = 0; i < finalFrames; i++) {
+    const v = resampled[startF + i];
+    if (Math.abs(v) > silThresh) {
+      sumSq += v * v;
+      activeCount++;
+    }
+  }
+  const rms = activeCount > 0 ? Math.sqrt(sumSq / activeCount) : peak;
+  const gain = rms > 50 ? Math.min(4.5, 9500 / rms) : 1.0;
   const out = Buffer.allocUnsafe(finalFrames * 2);
   for (let i = 0; i < finalFrames; i++) {
-    const sample = Math.max(-32768, Math.min(32767, Math.round(resampled[startF + i] * gain)));
+    const x = (resampled[startF + i] * gain) / 30000;
+    const soft = Math.abs(x) <= 0.75 ? x : Math.sign(x) * (0.75 + 0.25 * Math.tanh((Math.abs(x) - 0.75) / 0.25));
+    const sample = Math.max(-32767, Math.min(32767, Math.round(soft * 30000)));
     out.writeInt16LE(sample, i * 2);
   }
   return out;
