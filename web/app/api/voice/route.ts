@@ -239,6 +239,7 @@ export async function POST(req: NextRequest) {
 
   // 4. Synthesize spoken reply via Groq Orpheus TTS (WAV -> 16kHz 16-bit mono PCM)
   let pcm16: Buffer = Buffer.alloc(0);
+  let ttsErr = "";
   try {
     const ttsRes = await fetch("https://api.groq.com/openai/v1/audio/speech", {
       method: "POST",
@@ -249,7 +250,7 @@ export async function POST(req: NextRequest) {
       body: JSON.stringify({
         model: "canopylabs/orpheus-v1-english",
         input: replyText,
-        voice: "autumn",
+        voice: "tara",
         response_format: "wav",
       }),
     });
@@ -261,9 +262,11 @@ export async function POST(req: NextRequest) {
       if (pcm16.length > 384000) {
         pcm16 = pcm16.subarray(0, 384000);
       }
+    } else {
+      ttsErr = `HTTP ${ttsRes.status}: ${(await ttsRes.text().catch(() => "")).slice(0, 120)}`;
     }
-  } catch {
-    // Fallback: ESP32 still displays X-AI-Reply text on screen
+  } catch (e) {
+    ttsErr = String(e).slice(0, 120);
   }
 
   return new NextResponse(new Uint8Array(pcm16), {
@@ -273,6 +276,7 @@ export async function POST(req: NextRequest) {
       "Content-Length": String(pcm16.length),
       "X-Sample-Rate": "16000",
       "X-AI-Reply": sanitizeHeaderAscii(replyText),
+      ...(ttsErr ? { "X-TTS-Error": sanitizeHeaderAscii(ttsErr) } : {}),
       "Cache-Control": "no-store",
     },
   });
