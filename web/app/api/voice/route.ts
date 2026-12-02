@@ -41,7 +41,7 @@ function formatNodeSummary(label: string, raw: string | null, nowMs: number): st
   }
 }
 
-/** Parse a WAV buffer and resample 16-bit PCM to 16 kHz mono signed LE PCM. */
+/** Parse a WAV buffer, filter+resample 16-bit PCM to 16 kHz mono, trim silence & normalize. */
 function wavToPcm16kMono(wav: Buffer): Buffer {
   if (wav.length < 44 || wav.toString("ascii", 0, 4) !== "RIFF") {
     return Buffer.alloc(0);
@@ -67,23 +67,72 @@ function wavToPcm16kMono(wav: Buffer): Buffer {
   const inFrames = Math.floor(dataSize / (2 * channels));
   if (inFrames < 2) return Buffer.alloc(0);
 
+  // Extract mono float array and apply anti-aliasing Hamming-windowed sinc FIR when downsampling
+  const mono = new Float32Array(inFrames);
+  for (let i = 0; i < inFrames; i++) {
+    const base = dataStart + i * 2 * channels;
+    mono[i] =
+      channels === 1
+        ? wav.readInt16LE(base)
+        : (wav.readInt16LE(base) + wav.readInt16LE(base + 2)) * 0.5;
+  }
+
   const dstRate = 16000;
+  let filtered = mono;
+  if (srcRate > dstRate) {
+    const halfTaps = 6; // 13-tap linear-phase low-pass FIR (~7.2 kHz cutoff)
+    const fc = (0.45 * dstRate) / srcRate;
+    const kernel = new Float32Array(halfTaps * 2 + 1);
+    let kSum = 0;
+    for (let k = -halfTaps; k <= halfTaps; k++) {
+      const w = 0.54 - 0.46 * Math.cos((2 * Math.PI * (k + halfTaps)) / (2 * halfTaps));
+      const h = k === 0 ? 2 * fc : Math.sin(2 * Math.PI * fc * k) / (Math.PI * k);
+      const val = h * w;
+      kernel[k + halfTaps] = val;
+      kSum += val;
+    }
+    for (let k = 0; k < kernel.length; k++) kernel[k] /= kSum;
+
+    filtered = new Float32Array(inFrames);
+    for (let i = 0; i < inFrames; i++) {
+      let acc = 0;
+      for (let k = -halfTaps; k <= halfTaps; k++) {
+        const idx = i + k < 0 ? 0 : i + k >= inFrames ? inFrames - 1 : i + k;
+        acc += mono[idx] * kernel[k + halfTaps];
+      }
+      filtered[i] = acc;
+    }
+  }
+
   const outFrames = Math.floor((inFrames * dstRate) / srcRate);
-  const out = Buffer.allocUnsafe(outFrames * 2);
-
-  const readMono = (frame: number) => {
-    const base = dataStart + frame * 2 * channels;
-    if (channels === 1) return wav.readInt16LE(base);
-    return Math.round((wav.readInt16LE(base) + wav.readInt16LE(base + 2)) / 2);
-  };
-
+  const resampled = new Float32Array(outFrames);
+  let peak = 1;
   for (let i = 0; i < outFrames; i++) {
     const srcPos = (i * srcRate) / dstRate;
     const idx = Math.floor(srcPos);
     const frac = srcPos - idx;
-    const s0 = readMono(idx);
-    const s1 = idx + 1 < inFrames ? readMono(idx + 1) : s0;
-    const sample = Math.max(-32768, Math.min(32767, Math.round(s0 + (s1 - s0) * frac)));
+    const s0 = filtered[idx];
+    const s1 = idx + 1 < inFrames ? filtered[idx + 1] : s0;
+    const val = s0 + (s1 - s0) * frac;
+    resampled[i] = val;
+    const a = Math.abs(val);
+    if (a > peak) peak = a;
+  }
+
+  // Trim leading/trailing silence (keep 80ms cushion at start and 160ms at end)
+  const silThresh = Math.max(80, peak * 0.015);
+  let startF = 0;
+  while (startF < outFrames - 1 && Math.abs(resampled[startF]) < silThresh) startF++;
+  let endF = outFrames - 1;
+  while (endF > startF && Math.abs(resampled[endF]) < silThresh) endF--;
+  startF = Math.max(0, startF - Math.floor(dstRate * 0.08));
+  endF = Math.min(outFrames - 1, endF + Math.floor(dstRate * 0.16));
+
+  const finalFrames = Math.max(1, endF - startF + 1);
+  const gain = peak > 100 ? Math.min(2.5, 24000 / peak) : 1.0;
+  const out = Buffer.allocUnsafe(finalFrames * 2);
+  for (let i = 0; i < finalFrames; i++) {
+    const sample = Math.max(-32768, Math.min(32767, Math.round(resampled[startF + i] * gain)));
     out.writeInt16LE(sample, i * 2);
   }
   return out;
@@ -172,9 +221,9 @@ export async function POST(req: NextRequest) {
 
   const systemPrompt =
     "You are the Barangay Sico-sico Flood Sentry AI voice assistant in Gigaquit, Surigao del Norte. " +
-    "Answer the user's question clearly and concisely in 1 to 3 short sentences (under 45 words) suitable for spoken audio. " +
+    "Answer clearly and concisely in 1 or 2 short sentences (under 30 words) suitable for spoken audio. " +
     "Use plain text only with no markdown, bullet points, or emojis. " +
-    "If they ask about river level, flood risk, weather, or sensors, use the live telemetry below.\n\n" +
+    "If asked about river level, flood risk, weather, or sensors, use the live telemetry below.\n\n" +
     "LIVE TELEMETRY:\n" +
     telemetryContext;
 
@@ -264,9 +313,9 @@ export async function POST(req: NextRequest) {
     if (ttsRes.ok) {
       const wavBuf = Buffer.from(await ttsRes.arrayBuffer());
       pcm16 = wavToPcm16kMono(wavBuf);
-      // Cap at 12 seconds (16000 * 2 * 12 = 384000 bytes) to fit comfortably in ESP32 PSRAM
-      if (pcm16.length > 384000) {
-        pcm16 = pcm16.subarray(0, 384000);
+      // Cap at 25 seconds (16000 * 2 * 25 = 800000 bytes) so sentences never clip mid-word
+      if (pcm16.length > 800000) {
+        pcm16 = pcm16.subarray(0, 800000);
       }
     } else {
       ttsErr = `HTTP ${ttsRes.status}: ${(await ttsRes.text().catch(() => "")).slice(0, 120)}`;
