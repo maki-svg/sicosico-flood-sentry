@@ -307,36 +307,80 @@ export async function POST(req: NextRequest) {
     .trim();
   const replyText = rawContent || "Sorry, I could not process your question.";
 
-  // 4. Synthesize spoken reply via Groq Orpheus TTS (WAV -> 16kHz 16-bit mono PCM)
+  // 4. Synthesize spoken reply (Deepgram Aura linear16 16kHz if configured, else Groq Orpheus TTS)
   let pcm16: Buffer = Buffer.alloc(0);
   let ttsErr = "";
-  try {
-    const ttsRes = await fetch("https://api.groq.com/openai/v1/audio/speech", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${groqKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "canopylabs/orpheus-v1-english",
-        input: replyText,
-        voice: "autumn",
-        response_format: "wav",
-      }),
-    });
+  const deepgramKey = process.env.DEEPGRAM_API_KEY;
 
-    if (ttsRes.ok) {
-      const wavBuf = Buffer.from(await ttsRes.arrayBuffer());
-      pcm16 = wavToPcm16kMono(wavBuf);
-      // Cap at 25 seconds (16000 * 2 * 25 = 800000 bytes) so sentences never clip mid-word
-      if (pcm16.length > 800000) {
-        pcm16 = pcm16.subarray(0, 800000);
+  if (deepgramKey) {
+    try {
+      const dgRes = await fetch(
+        "https://api.deepgram.com/v1/speak?model=aura-2-thalia-en&encoding=linear16&sample_rate=16000&container=none",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Token ${deepgramKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ text: replyText }),
+        }
+      );
+      if (dgRes.ok) {
+        const rawPcm = Buffer.from(await dgRes.arrayBuffer());
+        // Wrap or normalize raw 16kHz PCM cleanly via same RMS + tanh limiter
+        const fakeWav = Buffer.alloc(44 + rawPcm.length);
+        fakeWav.write("RIFF", 0);
+        fakeWav.writeUInt32LE(36 + rawPcm.length, 4);
+        fakeWav.write("WAVEfmt ", 8);
+        fakeWav.writeUInt32LE(16, 16);
+        fakeWav.writeUInt16LE(1, 20);
+        fakeWav.writeUInt16LE(1, 22);
+        fakeWav.writeUInt32LE(16000, 24);
+        fakeWav.writeUInt32LE(32000, 28);
+        fakeWav.writeUInt16LE(2, 32);
+        fakeWav.writeUInt16LE(16, 34);
+        fakeWav.write("data", 36);
+        fakeWav.writeUInt32LE(rawPcm.length, 40);
+        rawPcm.copy(fakeWav, 44);
+        pcm16 = wavToPcm16kMono(fakeWav);
+        if (pcm16.length > 800000) pcm16 = pcm16.subarray(0, 800000);
+      } else {
+        ttsErr = `Deepgram HTTP ${dgRes.status}: ${(await dgRes.text().catch(() => "")).slice(0, 120)}`;
       }
-    } else {
-      ttsErr = `HTTP ${ttsRes.status}: ${(await ttsRes.text().catch(() => "")).slice(0, 120)}`;
+    } catch (e) {
+      ttsErr = String(e).slice(0, 120);
     }
-  } catch (e) {
-    ttsErr = String(e).slice(0, 120);
+  }
+
+  if (pcm16.length === 0) {
+    try {
+      const ttsRes = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${groqKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "canopylabs/orpheus-v1-english",
+          input: replyText,
+          voice: "autumn",
+          response_format: "wav",
+        }),
+      });
+
+      if (ttsRes.ok) {
+        const wavBuf = Buffer.from(await ttsRes.arrayBuffer());
+        pcm16 = wavToPcm16kMono(wavBuf);
+        // Cap at 25 seconds (16000 * 2 * 25 = 800000 bytes) so sentences never clip mid-word
+        if (pcm16.length > 800000) {
+          pcm16 = pcm16.subarray(0, 800000);
+        }
+      } else if (!ttsErr) {
+        ttsErr = `HTTP ${ttsRes.status}: ${(await ttsRes.text().catch(() => "")).slice(0, 120)}`;
+      }
+    } catch (e) {
+      if (!ttsErr) ttsErr = String(e).slice(0, 120);
+    }
   }
 
   return new NextResponse(new Uint8Array(pcm16), {
