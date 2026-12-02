@@ -250,7 +250,7 @@ export async function POST(req: NextRequest) {
       body: JSON.stringify({
         model: "canopylabs/orpheus-v1-english",
         input: replyText,
-        voice: "tara",
+        voice: "autumn",
         response_format: "wav",
       }),
     });
