@@ -5,6 +5,8 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
+let cachedChatModel = "";
+
 interface NodeTelemetry {
   node: number;
   depthCm?: number;
@@ -176,7 +178,7 @@ export async function POST(req: NextRequest) {
     "LIVE TELEMETRY:\n" +
     telemetryContext;
 
-  // 3. Generate reply with Groq chat (try llama-3.1-8b-instant, else auto-pick from /v1/models)
+  // 3. Generate reply with Groq chat (use cached working model or fast free-tier default)
   const callGroqChat = async (model: string) =>
     fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
@@ -195,8 +197,11 @@ export async function POST(req: NextRequest) {
       }),
     });
 
-  let chatRes = await callGroqChat("llama-3.1-8b-instant");
-  if (chatRes.status === 404 || chatRes.status === 403 || chatRes.status === 400) {
+  const primaryModel = cachedChatModel || "openai/gpt-oss-20b";
+  let chatRes = await callGroqChat(primaryModel);
+  if (chatRes.ok) {
+    cachedChatModel = primaryModel;
+  } else if (chatRes.status === 404 || chatRes.status === 403 || chatRes.status === 400) {
     const modelsRes = await fetch("https://api.groq.com/openai/v1/models", {
       headers: { Authorization: `Bearer ${groqKey}` },
     });
@@ -217,6 +222,7 @@ export async function POST(req: NextRequest) {
         const retry = await callGroqChat(fallbackModel);
         if (retry.ok) {
           chatRes = retry;
+          cachedChatModel = fallbackModel;
           break;
         }
         chatRes = retry;
